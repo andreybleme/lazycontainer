@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 )
 
@@ -114,8 +115,12 @@ func GetDetails(id string) (ContainerDetails, error) {
 	return containerDetails, nil
 }
 
+// LogTailLines is how many lines from the end of the logs GetLogs fetches.
+// Reading everything would be slow and heavy to render for chatty containers.
+const LogTailLines = 1000
+
 func GetLogs(id string) (string, error) {
-	output, err := exec.Command("container", "logs", id).Output()
+	output, err := exec.Command("container", "logs", "-n", strconv.Itoa(LogTailLines), id).Output()
 	if err != nil {
 		return "Error reading container logs", err
 	}

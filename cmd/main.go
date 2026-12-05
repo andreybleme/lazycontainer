@@ -29,6 +29,9 @@ type model struct {
 
 	containerTab string
 	logsViewport viewport.Model
+
+	width  int
+	height int
 }
 
 // container tab menu constants
@@ -37,7 +40,45 @@ const (
 	containerLogsTab = "Logs"
 	infoBoxWidth     = 60
 	infoBoxRows      = 10
+	minLeftWidth     = 30
 )
+
+// resize fits every pane to the terminal size: the two tables are stacked in
+// a left column and the info box takes the remaining width, full height.
+func (m *model) resize(width, height int) {
+	m.width, m.height = width, height
+
+	leftWidth := max(minLeftWidth, width/3)
+	rightWidth := max(10, width-leftWidth)
+
+	topHeight := height / 2
+	bottomHeight := height - topHeight
+
+	m.containersTable.SetColumns(tableColumns(m.containersTable.Columns(), leftWidth-2, 10))
+	m.imageTable.SetColumns(tableColumns(m.imageTable.Columns(), leftWidth-2, (leftWidth-2)*6/10))
+	m.containersTable.SetHeight(max(3, topHeight-2))
+	m.imageTable.SetHeight(max(3, bottomHeight-2))
+
+	// info box: border (2) + horizontal padding (4); tabs row (1) + border (2)
+	m.logsViewport.Width = max(1, rightWidth-6)
+	wasAtBottom := m.logsViewport.AtBottom()
+	m.logsViewport.Height = max(1, height-3)
+	if wasAtBottom {
+		m.logsViewport.GotoBottom()
+	}
+}
+
+// tableColumns keeps titles and sizes the first column to firstWidth and the
+// second to fill the inner width (each cell adds 2 columns of padding).
+func tableColumns(cols []table.Column, inner, firstWidth int) []table.Column {
+	if len(cols) < 2 {
+		return cols
+	}
+	firstWidth = max(4, min(firstWidth, inner-8))
+	cols[0].Width = firstWidth
+	cols[1].Width = max(1, inner-firstWidth-4)
+	return cols
+}
 
 func (m model) Init() tea.Cmd {
 	return nil
@@ -47,6 +88,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.resize(msg.Width, msg.Height)
 	case tea.KeyMsg:
 		switch msg.String() {
 		case "tab":
@@ -109,7 +152,8 @@ func (m *model) loadContainerTab() {
 			m.infoBox = logs
 		}
 		m.logsViewport.SetContent(m.infoBox)
-		m.logsViewport.GotoTop()
+		// always start from the latest log line
+		m.logsViewport.GotoBottom()
 		return
 	}
 
@@ -148,23 +192,37 @@ func (m *model) loadImageInfo() {
 }
 
 func (m model) View() string {
+	if m.width == 0 || m.height == 0 {
+		return ""
+	}
+
+	leftWidth := max(minLeftWidth, m.width/3)
+	rightWidth := max(10, m.width-leftWidth)
+	topHeight := m.height / 2
+	bottomHeight := m.height - topHeight
+
 	tables := lipgloss.JoinVertical(lipgloss.Left,
-		baseStyle.Render(m.containersTable.View()),
-		baseStyle.Render(m.imageTable.View()),
+		baseStyle.Height(topHeight-2).MaxHeight(topHeight).Render(m.containersTable.View()),
+		baseStyle.Height(bottomHeight-2).MaxHeight(bottomHeight).Render(m.imageTable.View()),
 	)
 
 	infoBoxStyle := lipgloss.NewStyle().
 		BorderStyle(lipgloss.NormalBorder()).
 		BorderForeground(lipgloss.Color("240")).
-		Width(infoBoxWidth).
-		Height(14).
+		Width(rightWidth-2).
+		Height(m.height-2).
+		MaxHeight(m.height).
 		Padding(0, 2)
 
 	infoBox := m.infoBox
 	if m.containersTable.Focused() {
-		content := lipgloss.NewStyle().MaxHeight(20).Render(m.infoBox)
+		var content string
 		if m.containerTab == containerLogsTab {
-			content = m.logsViewport.View()
+			// the viewport already renders only the visible lines; just clip
+			// long lines so they cannot break the layout
+			content = lipgloss.NewStyle().MaxWidth(m.logsViewport.Width).Render(m.logsViewport.View())
+		} else {
+			content = lipgloss.NewStyle().MaxHeight(max(1, m.height-3)).Render(m.infoBox)
 		}
 		infoBox = lipgloss.JoinVertical(lipgloss.Left,
 			m.containerTabs(),
@@ -278,7 +336,7 @@ func main() {
 		containerTab:    containerInfoTab,
 		logsViewport:    viewport.New(infoBoxWidth, infoBoxRows),
 	}
-	if _, err := tea.NewProgram(m).Run(); err != nil {
+	if _, err := tea.NewProgram(m, tea.WithAltScreen()).Run(); err != nil {
 		fmt.Println("Error running program:", err)
 		os.Exit(1)
 	}
