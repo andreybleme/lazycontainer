@@ -21,10 +21,15 @@ lazycontainer is a terminal UI (Go, Bubbletea) that lists and inspects Apple `co
 - The program runs in the alt screen and fills the whole terminal. `tea.WindowSizeMsg` calls `model.resize`, which sizes the tables, the logs viewport and, via `View`, the info box. Do not reintroduce fixed widths or heights for panes; derive them from `m.width`/`m.height`.
 - Layout: left column (1/3 width, min 30) with containers on top and images below; the right pane is the info/logs box using the remaining width and full height.
 - Borders cost 2 columns/rows, table cells add 2 columns of padding each. Keep `TestViewFillsTerminal` passing when changing layout (output must equal terminal width and height).
-- Keys: `tab` switches containers/images, `enter` loads details, `left/right` switches Info/Logs tab, `q`/`ctrl+c` quits. Update `README.md` when keys change.
+- Three panes (`pane` type): containers, images, details. `model.focus` receives keys; `model.source` is the table whose selection the details pane shows. Focus changes go through `focusPane`; the mouse is enabled (`tea.WithMouseCellMotion`) and clicks use `paneAt`. The focused pane has a thick blue border (`paneStyle`).
+- Containers list: `container list --all --format json` is parsed by `container.ParseList`. Compose containers are detected by the labels `com.docker.compose.project` / `.service` and shown by service name under a project header (`buildRows`). `model.rows` maps each table row to a header or to `model.containers[idx]`; never index `m.containers` with the table cursor, use `selectedContainer()`. The cursor skips headers (`skipHeaders`) and `setContainers` keeps the selection by container ID.
+- Stats tab: `container stats --no-stream --format json` polled in a loop: the next sample is scheduled when the previous answer arrives (a sample takes ~2s, so never use a fixed ticker). `statsGen` invalidates old loops/answers; call `startStats` whenever the stats target changes. A stopped or restarting container makes the CLI answer `[]` (`ErrNotRunning`): keep polling and keep the last sample on screen. The tab bar is always rendered, whichever pane has the focus.
+- Keys: `tab`/`shift+tab` cycle panes, `enter` loads details, `left/right` cycles Info/Logs/Stats tabs, `q`/`ctrl+c` quits. Add every new key to the `shortcuts` list in `cmd/main.go` (the `?` help modal is generated from it) and update `README.md`.
 
 ## Code rules
 
+- Always run `gofmt -l .`, `go vet ./...` and `go test ./...` after every change, before reporting it as done. Report the result.
+- Run the app with `go run cmd/main.go` (all code of the cmd package lives in main.go; keep it that way or use `go run ./cmd`) or with `air` for live reload.
 - Shell out to the `container` CLI only from `pkg/`; the UI layer calls those packages.
 - Handle empty lists and no selection (index bounds) before reading rows; see `loadContainerTab` and `loadImageInfo`.
 - Add a test for each behavior change in `cmd/main_test.go`; pkg code that runs the CLI should keep parsing in testable functions.

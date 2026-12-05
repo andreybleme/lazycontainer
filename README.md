@@ -30,9 +30,17 @@ $ lazycontainer
 
 Press `key-up` ⬆️ / `key-down` ⬇️ to navigate across containers.
 
-Press `tab` to switch between containers and images.
+Containers started with docker compose are grouped by project, like a desktop app: a header per project (`▾ deploy  3/3 up`) and, below it, each service by name. Containers that were not started by compose go under `standalone`. The Info tab also shows the project and service.
 
-Press `enter` to select a resource (container or image) and see its details.
+Press `tab` / `shift+tab` to move between the three panels (containers, images, details), or click a panel with the mouse. The focused panel is drawn with a thick blue border.
+
+Press `left` / `right` to switch the container tabs: Info, Logs and Stats (live CPU, memory, network, disk and process count, refreshed continuously; if the container restarts it keeps the last sample and recovers by itself).
+
+Press `enter` to select a resource (container or image) and see its details. On a container, `enter` also moves the focus to the details panel.
+
+Press `?` to open a modal with all keyboard shortcuts (`esc` or `?` closes it).
+
+On a selected container: `u` start, `s` stop, `r` restart.
 
 Press `q` or `ctrl+c` to exit
 
