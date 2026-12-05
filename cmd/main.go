@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -14,6 +16,8 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 
 	container "lazycontainer/pkg/container"
 	image "lazycontainer/pkg/image"
@@ -67,6 +71,24 @@ type model struct {
 	logLines []string
 	logsErr  string
 
+	// wrapped logs: logWrap caches the rows of every raw line for width
+	// logWrapW; logRows is the flattened list the viewport scrolls over and
+	// logStarts[i] the first row of raw line i (one extra entry ends the list).
+	logWrap   [][]logRow
+	logWrapW  int
+	logRows   []logRow
+	logStarts []int
+
+	// selection of logs text. Positions name a raw line, a row of its wrap and
+	// a column, so they stay on the same text while lines arrive or the user
+	// scrolls. logSel is set once the mouse moved away from the press cell.
+	copy      func(string) error // clipboard (replaceable in tests)
+	logSel    bool
+	logDrag   bool // the left button is held after a press on the logs text
+	logAnchor logPos
+	logHead   logPos
+	logNotice string
+
 	width  int
 	height int
 
@@ -82,6 +104,115 @@ type model struct {
 	statsErr error
 	hasStats bool // stats holds a good sample of statsID
 	statsGen int
+}
+
+// logRow is one screen row of a (possibly wrapped) raw log line.
+type logRow struct {
+	text  string // as rendered, may carry ANSI codes
+	plain string // text without ANSI codes
+	width int    // display width of plain
+	line  int    // index of the raw line (filled when rows are flattened)
+	sub   int    // position of this row inside the wrap of its raw line
+}
+
+// logPos is a cell of the logs text: raw line, row within its wrap, column.
+type logPos struct{ line, sub, col int }
+
+func (p logPos) less(q logPos) bool {
+	if p.line != q.line {
+		return p.line < q.line
+	}
+	if p.sub != q.sub {
+		return p.sub < q.sub
+	}
+	return p.col < q.col
+}
+
+// logCopiedMsg is the answer of the clipboard command.
+type logCopiedMsg struct {
+	lines int
+	err   error
+}
+
+const (
+	sgrReverse   = "\x1b[7m"
+	sgrNoReverse = "\x1b[27m"
+)
+
+// wrapRows hard-wraps one raw line to width display cells (ANSI and wide
+// characters aware). An empty line is one empty row.
+func wrapRows(s string, width int) []logRow {
+	parts := strings.Split(ansi.Hardwrap(s, max(1, width), true), "\n")
+	rows := make([]logRow, len(parts))
+	for i, p := range parts {
+		plain := ansi.Strip(p)
+		rows[i] = logRow{text: p, plain: plain, width: ansi.StringWidth(plain), sub: i}
+	}
+	return rows
+}
+
+// selCols returns the half-open range of cells of row r covered by a selection
+// from (r1,c1) to (r2,c2), both ends included.
+func selCols(width, r, r1, c1, r2, c2 int) (a, b int) {
+	a, b = 0, width
+	if r == r1 {
+		a = min(c1, width)
+	}
+	if r == r2 {
+		b = min(b, c2+1)
+	}
+	return a, max(a, b)
+}
+
+// selectionText returns the text of a selection. Rows that continue a wrapped
+// line are joined without a newline; trailing spaces are trimmed where a line
+// ends and at the end of the text.
+func selectionText(rows []logRow, r1, c1, r2, c2 int) string {
+	var lines []string
+	var cur strings.Builder
+	flush := func() {
+		lines = append(lines, strings.TrimRight(cur.String(), " "))
+		cur.Reset()
+	}
+	for r := max(r1, 0); r <= r2 && r < len(rows); r++ {
+		if a, b := selCols(rows[r].width, r, r1, c1, r2, c2); a < b {
+			cur.WriteString(ansi.Cut(rows[r].plain, a, b))
+		}
+		if r < r2 && r+1 < len(rows) && rows[r+1].line != rows[r].line {
+			flush()
+		}
+	}
+	flush()
+	return strings.Join(lines, "\n")
+}
+
+// highlightRow shows the cells [a,b) of a row in reverse video.
+func highlightRow(text string, a, b, width int) string {
+	return ansi.Cut(text, 0, a) + sgrReverse + ansi.Strip(ansi.Cut(text, a, b)) + sgrNoReverse + ansi.Cut(text, b, width)
+}
+
+// defaultCopy puts text in the system clipboard: pbcopy on macOS, an OSC 52
+// escape sequence (understood by most terminals, also over ssh) otherwise.
+func defaultCopy(text string) error {
+	if runtime.GOOS == "darwin" {
+		if path, err := exec.LookPath("pbcopy"); err == nil {
+			cmd := exec.Command(path)
+			cmd.Stdin = strings.NewReader(text)
+			return cmd.Run()
+		}
+	}
+	termenv.NewOutput(os.Stdout).Copy(text)
+	return nil
+}
+
+func copyCmd(copyFn func(string) error, text string) tea.Cmd {
+	lines := strings.Count(text, "\n") + 1
+	return func() tea.Msg {
+		if copyFn == nil {
+			return logCopiedMsg{err: errors.New("no clipboard available")}
+		}
+		return logCopiedMsg{lines: lines, err: copyFn(text)}
+	}
 }
 
 // followFunc streams the logs of a container until ctx is cancelled.
@@ -180,6 +311,9 @@ func (m *model) syncLogs() tea.Cmd {
 	s := &logStream{id: want.ID, started: want.StartedAt, gen: m.logGen, cancel: cancel, ch: make(chan string, 1024)}
 	m.stream = s
 	m.logLines, m.logsErr = nil, ""
+	m.logWrap, m.logRows, m.logStarts = nil, nil, nil
+	m.clearSelection()
+	m.logNotice = ""
 	m.logsViewport.SetContent("")
 
 	follow := m.follow
@@ -200,10 +334,11 @@ func (m *model) syncLogs() tea.Cmd {
 
 // appendLogs adds lines to the buffer (last LogTailLines kept) and refreshes
 // the viewport. It follows the end only when the user is already there; when
-// they scrolled up it keeps their position even if old lines were trimmed.
+// they scrolled up it keeps the same text on screen even if old lines were
+// trimmed. A selection moves with its text and is cleared if it was trimmed.
 func (m *model) appendLogs(lines []string) {
 	atBottom := m.logsViewport.AtBottom()
-	offset := m.logsViewport.YOffset
+	topLine, topSub, hasTop := m.logTop()
 
 	for _, l := range lines {
 		m.logLines = append(m.logLines, strings.ReplaceAll(l, "\t", "    "))
@@ -211,26 +346,219 @@ func (m *model) appendLogs(lines []string) {
 	dropped := 0
 	if over := len(m.logLines) - container.LogTailLines; over > 0 {
 		m.logLines = append([]string(nil), m.logLines[over:]...)
+		m.logWrap = m.logWrap[min(over, len(m.logWrap)):]
 		dropped = over
 	}
+	if dropped > 0 && (m.logSel || m.logDrag) {
+		m.logAnchor.line -= dropped
+		m.logHead.line -= dropped
+		if m.logAnchor.line < 0 || m.logHead.line < 0 {
+			m.clearSelection()
+		}
+	}
 	m.renderLogs()
-	if atBottom {
+	switch {
+	case atBottom:
 		m.logsViewport.GotoBottom()
-	} else {
-		m.logsViewport.SetYOffset(max(0, offset-dropped))
+	case hasTop:
+		m.restoreTop(topLine-dropped, topSub)
 	}
 }
 
-// renderLogs puts the buffered lines (and the end notice) in the viewport.
-func (m *model) renderLogs() {
-	text := strings.Join(m.logLines, "\n")
-	if m.logsErr != "" {
-		if text != "" {
-			text += "\n"
-		}
-		text += "— " + m.logsErr + " —"
+// logTop returns the raw line and wrap row shown at the top of the viewport.
+func (m model) logTop() (line, sub int, ok bool) {
+	if y := m.logsViewport.YOffset; y >= 0 && y < len(m.logRows) {
+		return m.logRows[y].line, m.logRows[y].sub, true
 	}
-	m.logsViewport.SetContent(text)
+	return 0, 0, false
+}
+
+// restoreTop scrolls so that row sub of raw line is at the top again.
+func (m *model) restoreTop(line, sub int) {
+	if line < 0 || line+1 >= len(m.logStarts) {
+		m.logsViewport.SetYOffset(0)
+		return
+	}
+	n := m.logStarts[line+1] - m.logStarts[line]
+	m.logsViewport.SetYOffset(m.logStarts[line] + min(sub, max(0, n-1)))
+}
+
+// wrapLogs brings the wrap cache in line with logLines: only new lines are
+// wrapped unless the width changed.
+func (m *model) wrapLogs() {
+	w := m.logsViewport.Width
+	if m.logWrapW != w || len(m.logWrap) > len(m.logLines) {
+		m.logWrap, m.logWrapW = nil, w
+	}
+	for len(m.logWrap) < len(m.logLines) {
+		m.logWrap = append(m.logWrap, wrapRows(m.logLines[len(m.logWrap)], w))
+	}
+}
+
+// renderLogs flattens the wrapped lines (and the end notice) into rows and
+// puts them in the viewport.
+func (m *model) renderLogs() {
+	m.wrapLogs()
+	rows := make([]logRow, 0, len(m.logRows))
+	starts := make([]int, 0, len(m.logWrap)+2)
+	add := func(line int, wrapped []logRow) {
+		starts = append(starts, len(rows))
+		for _, r := range wrapped {
+			r.line = line
+			rows = append(rows, r)
+		}
+	}
+	for i, wrapped := range m.logWrap {
+		add(i, wrapped)
+	}
+	if m.logsErr != "" {
+		add(len(m.logLines), wrapRows("— "+m.logsErr+" —", m.logsViewport.Width))
+	}
+	starts = append(starts, len(rows))
+	m.logRows, m.logStarts = rows, starts
+
+	var text strings.Builder
+	for i, r := range rows {
+		if i > 0 {
+			text.WriteByte('\n')
+		}
+		text.WriteString(r.text)
+	}
+	m.logsViewport.SetContent(text.String())
+}
+
+// clearSelection forgets the selection (the copied notice stays).
+func (m *model) clearSelection() {
+	m.logSel, m.logDrag = false, false
+	m.logAnchor, m.logHead = logPos{}, logPos{}
+}
+
+// rowOf returns the row index of a selection position.
+func (m model) rowOf(p logPos) (int, bool) {
+	if p.line < 0 || p.line+1 >= len(m.logStarts) {
+		return 0, false
+	}
+	r := m.logStarts[p.line] + p.sub
+	if r >= m.logStarts[p.line+1] {
+		return 0, false
+	}
+	return r, true
+}
+
+// selRange returns the selection as ordered (row, column) ends.
+func (m model) selRange() (r1, c1, r2, c2 int, ok bool) {
+	if !m.logSel {
+		return
+	}
+	a, b := m.logAnchor, m.logHead
+	if b.less(a) {
+		a, b = b, a
+	}
+	r1, ok1 := m.rowOf(a)
+	r2, ok2 := m.rowOf(b)
+	return r1, a.col, r2, b.col, ok1 && ok2
+}
+
+// logsTextVisible reports whether the logs rows are on screen.
+func (m model) logsTextVisible() bool {
+	return m.logsActive() && !m.showHelp && (len(m.logLines) > 0 || m.logsErr != "")
+}
+
+// logOrigin is the screen cell of the first logs cell: left column, panel
+// border (1) and padding (2); border (1) and tab bar (1).
+func (m model) logOrigin() (x, y int) {
+	leftW, _, _, _ := m.layout()
+	return leftW + 3, 2
+}
+
+// logPosAt maps a screen cell of the logs text to a position.
+func (m model) logPosAt(x, y int) (logPos, bool) {
+	x0, y0 := m.logOrigin()
+	col, rel := x-x0, y-y0
+	row := m.logsViewport.YOffset + rel
+	if col < 0 || col >= m.logsViewport.Width || rel < 0 || rel >= m.logsViewport.Height || row >= len(m.logRows) {
+		return logPos{}, false
+	}
+	return logPos{m.logRows[row].line, m.logRows[row].sub, col}, true
+}
+
+// dragPos maps a cell to a position while the button is held, clamping to the
+// logs area. Above or below it the viewport scrolls one row per mouse event
+// and the position is the first or last visible row.
+func (m *model) dragPos(x, y int, scroll bool) logPos {
+	x0, y0 := m.logOrigin()
+	h, w := m.logsViewport.Height, m.logsViewport.Width
+	rel, col := y-y0, min(max(x-x0, 0), w-1)
+	switch {
+	case rel < 0:
+		if scroll {
+			m.logsViewport.ScrollUp(1)
+		}
+		rel, col = 0, 0
+	case rel >= h:
+		if scroll {
+			m.logsViewport.ScrollDown(1)
+		}
+		rel, col = h-1, w-1
+	}
+	row := m.logsViewport.YOffset + rel
+	if row >= len(m.logRows) {
+		row, col = len(m.logRows)-1, w-1
+	}
+	row = max(row, 0)
+	if len(m.logRows) == 0 {
+		return logPos{}
+	}
+	return logPos{m.logRows[row].line, m.logRows[row].sub, col}
+}
+
+// logsMouse handles the left button on the logs text: press starts a
+// selection, motion extends it and release copies it.
+func (m *model) logsMouse(msg tea.MouseMsg) tea.Cmd {
+	switch msg.Action {
+	case tea.MouseActionPress:
+		m.clearSelection()
+		m.logNotice = ""
+		if pos, ok := m.logPosAt(msg.X, msg.Y); ok {
+			m.logDrag, m.logAnchor, m.logHead = true, pos, pos
+		}
+	case tea.MouseActionMotion:
+		if msg.Button != tea.MouseButtonLeft {
+			m.logDrag = false
+			return nil
+		}
+		m.logHead = m.dragPos(msg.X, msg.Y, true)
+		m.logSel = m.logHead != m.logAnchor
+	case tea.MouseActionRelease:
+		m.logHead = m.dragPos(msg.X, msg.Y, false)
+		m.logDrag = false
+		m.logSel = m.logHead != m.logAnchor
+		if r1, c1, r2, c2, ok := m.selRange(); ok {
+			if text := selectionText(m.logRows, r1, c1, r2, c2); text != "" {
+				return copyCmd(m.copy, text)
+			}
+		}
+	}
+	return nil
+}
+
+// logsView renders the visible rows, with the selection in reverse video.
+func (m model) logsView() string {
+	w, h := m.logsViewport.Width, m.logsViewport.Height
+	top := min(max(m.logsViewport.YOffset, 0), len(m.logRows))
+	end := min(top+h, len(m.logRows))
+	r1, c1, r2, c2, sel := m.selRange()
+	lines := make([]string, 0, end-top)
+	for r := top; r < end; r++ {
+		text := m.logRows[r].text
+		if sel && r >= r1 && r <= r2 {
+			if a, b := selCols(m.logRows[r].width, r, r1, c1, r2, c2); a < b {
+				text = highlightRow(text, a, b, m.logRows[r].width)
+			}
+		}
+		lines = append(lines, text)
+	}
+	return lipgloss.NewStyle().Width(w).Height(h).MaxWidth(w).MaxHeight(h).Render(strings.Join(lines, "\n"))
 }
 
 // statsInterval is the pause between the end of one stats sample and the start
@@ -573,9 +901,18 @@ func (m *model) resize(width, height int) {
 
 	// info box: border (2) + horizontal padding (4); tabs row (1) + border (2)
 	// 1 column is reserved for the scrollbar
-	m.logsViewport.Width = max(1, rightWidth-7)
 	wasAtBottom := m.logsViewport.AtBottom()
+	topLine, topSub, hasTop := m.logTop()
+	oldWidth := m.logsViewport.Width
+	m.logsViewport.Width = max(1, rightWidth-7)
 	m.logsViewport.Height = max(1, height-3)
+	m.clearSelection() // positions refer to the old wrap
+	if m.logsViewport.Width != oldWidth {
+		m.renderLogs() // re-wrap
+		if !wasAtBottom && hasTop {
+			m.restoreTop(topLine, topSub)
+		}
+	}
 	if wasAtBottom {
 		m.logsViewport.GotoBottom()
 	}
@@ -652,18 +989,35 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.showHelp {
 			return m, nil
 		}
+		if m.logDrag && (msg.Action == tea.MouseActionMotion || msg.Action == tea.MouseActionRelease) {
+			return m, m.logsMouse(msg)
+		}
+		m.logDrag = false // a new press or a wheel turn means the drag is over
 		p, ok := m.paneAt(msg.X, msg.Y)
 		if !ok {
 			return m, nil
 		}
 		if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress {
-			return m, m.focusPane(p)
+			cmd = m.focusPane(p)
+			if p == paneInfo && m.logsTextVisible() {
+				return m, tea.Batch(cmd, m.logsMouse(msg))
+			}
+			return m, cmd
 		}
 		// wheel over the logs scrolls them, whatever panel has the focus
 		if p == paneInfo && m.source == paneContainers && m.containerTab == containerLogsTab {
 			m.logsViewport, cmd = m.logsViewport.Update(msg)
 		}
 		return m, cmd
+	case logCopiedMsg:
+		if msg.err != nil {
+			m.logNotice = "Copy failed: " + msg.err.Error()
+		} else if msg.lines == 1 {
+			m.logNotice = "Copied 1 line"
+		} else {
+			m.logNotice = fmt.Sprintf("Copied %d lines", msg.lines)
+		}
+		return m, nil
 	case listTickMsg:
 		if msg.gen != m.listGen {
 			return m, nil // tick of a replaced loop
@@ -739,6 +1093,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setContainers(m.containers) // show the transient state now
 			m.infoBox = fmt.Sprintf("Running %s on %s...", a.label, c.ID)
 			return m, containerAction(a.label, c.ID, a.run)
+		case "esc":
+			if m.focus == paneInfo && (m.logSel || m.logDrag) {
+				m.clearSelection()
+				return m, nil
+			}
 		case "tab":
 			return m, m.focusPane((m.focus + 1) % paneCount)
 		case "shift+tab":
@@ -874,13 +1233,11 @@ func (m model) View() string {
 		var content string
 		switch m.containerTab {
 		case containerLogsTab:
-			// the viewport already renders only the visible lines; just clip
-			// long lines so they cannot break the layout
 			if len(m.logLines) == 0 && m.logsErr == "" {
 				content = lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("Waiting for logs...")
 				break
 			}
-			logs := lipgloss.NewStyle().MaxWidth(m.logsViewport.Width).Render(m.logsViewport.View())
+			logs := m.logsView()
 			bar := scrollbar(m.logsViewport.Height, m.logsViewport.TotalLineCount(), m.logsViewport.YOffset)
 			content = lipgloss.JoinHorizontal(lipgloss.Top, logs, bar)
 		case containerStatsTab:
@@ -1002,6 +1359,15 @@ func (m model) containerTabs() string {
 		}
 	}
 	headers = append(headers, inactiveTab.Render(keyHelp+" help"))
+	if m.logNotice != "" && m.logsActive() {
+		// room left in the panel (width - border - padding), minus the tabs
+		_, rightWidth, _, _ := m.layout()
+		room := rightWidth - 6 - lipgloss.Width(lipgloss.JoinHorizontal(lipgloss.Left, headers...)) - 2
+		if room >= 4 {
+			notice := lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Padding(0, 1)
+			headers = append(headers, notice.Render(ansi.Truncate(m.logNotice, room, "…")))
+		}
+	}
 	return lipgloss.JoinHorizontal(lipgloss.Left, headers...)
 }
 
@@ -1077,6 +1443,7 @@ func main() {
 		containerTab:    containerInfoTab,
 		logsViewport:    viewport.New(infoBoxWidth, infoBoxRows),
 		follow:          container.FollowLogs,
+		copy:            defaultCopy,
 	}
 	m.setContainers(containers)
 	final, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
@@ -1110,6 +1477,8 @@ var shortcuts = []shortcut{
 	{"click", "Focus a panel with the mouse", "Navigation"},
 	{"enter", "Load details of the selection", "Navigation"},
 	{"←/→", "Switch Info / Logs / Stats tab", "Navigation"},
+	{"drag", "Select logs text and copy it", "Logs"},
+	{"esc", "Clear the logs selection", "Logs"},
 	{keyStart, "Start container", "Container"},
 	{keyStop, "Stop container", "Container"},
 	{keyRestart, "Restart container", "Container"},

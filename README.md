@@ -36,6 +36,8 @@ Press `tab` / `shift+tab` to move between the three panels (containers, images, 
 
 Press `left` / `right` to switch the container tabs: Info, Logs (live: new lines appear as the container writes them, and they follow the end unless you scroll up) and Stats (live CPU, memory, network, disk and process count, refreshed continuously; if the container restarts it keeps the last sample and recovers by itself).
 
+In the Logs tab long lines wrap onto the next rows. Drag with the left mouse button over the logs to select text: it is highlighted and copied to the clipboard when you release the button (`pbcopy` on macOS, an OSC 52 escape elsewhere), and the tab bar shows `Copied N lines`. Wrapped rows are copied as one line. Dragging above or below the logs scrolls them. A click without dragging, `esc` (details panel focused), a resize or a reopened stream clears the selection.
+
 Press `enter` to select a resource (container or image) and see its details. On a container, `enter` also moves the focus to the details panel.
 
 Press `?` to open a modal with all keyboard shortcuts (`esc` or `?` closes it).
