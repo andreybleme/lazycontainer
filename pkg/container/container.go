@@ -1,12 +1,16 @@
 package container
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Container struct {
@@ -19,6 +23,10 @@ type Container struct {
 	// empty for containers that were not started by compose.
 	Project string
 	Service string
+
+	// StartedAt changes every time the container starts, so a restart can be
+	// detected by comparing it between two list refreshes.
+	StartedAt string
 }
 
 // Compose labels set by docker compose / container-compose.
@@ -70,7 +78,8 @@ type containerInspectRaw struct {
 
 type listEntryRaw struct {
 	Status struct {
-		State string `json:"state"`
+		State       string `json:"state"`
+		StartedDate string `json:"startedDate"`
 	} `json:"status"`
 	Configuration struct {
 		ID     string            `json:"id"`
@@ -91,12 +100,13 @@ func ParseList(data []byte) ([]Container, error) {
 	containers := make([]Container, 0, len(entries))
 	for _, e := range entries {
 		c := Container{
-			ID:      e.Configuration.ID,
-			Name:    e.Configuration.ID,
-			State:   e.Status.State,
-			Image:   e.Configuration.Image.Reference,
-			Project: e.Configuration.Labels[labelComposeProject],
-			Service: e.Configuration.Labels[labelComposeService],
+			ID:        e.Configuration.ID,
+			Name:      e.Configuration.ID,
+			State:     e.Status.State,
+			StartedAt: e.Status.StartedDate,
+			Image:     e.Configuration.Image.Reference,
+			Project:   e.Configuration.Labels[labelComposeProject],
+			Service:   e.Configuration.Labels[labelComposeService],
 		}
 		// a service name without a project is not a compose group
 		if c.Project != "" && c.Service != "" {
@@ -152,17 +162,66 @@ func GetDetails(id string) (ContainerDetails, error) {
 	return containerDetails, nil
 }
 
-// LogTailLines is how many lines from the end of the logs GetLogs fetches.
+// LogTailLines is how many lines from the end of the logs are loaded and kept.
 // Reading everything would be slow and heavy to render for chatty containers.
 const LogTailLines = 1000
 
-func GetLogs(id string) (string, error) {
-	output, err := exec.Command("container", "logs", "-n", strconv.Itoa(LogTailLines), id).Output()
-	if err != nil {
-		return "Error reading container logs", err
-	}
+// maxLogLine caps the size of one log line kept in memory; the rest of a longer
+// line is dropped.
+const maxLogLine = 64 * 1024
 
-	return string(output), nil
+// FollowLogs streams the logs of a container: the last tail lines first and
+// then every new line, calling send for each one. It blocks until ctx is
+// cancelled (nil error) or the CLI exits (error with its message). The stream
+// survives container restarts.
+func FollowLogs(ctx context.Context, id string, tail int, send func(line string)) error {
+	cmd := exec.CommandContext(ctx, "container", "logs", "--follow", "-n", strconv.Itoa(tail), id)
+	return followCmd(ctx, cmd, send)
+}
+
+func followCmd(ctx context.Context, cmd *exec.Cmd, send func(string)) error {
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = time.Second // do not hang on pipes held by grandchildren
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	readLines(stdout, send)
+	err = cmd.Wait()
+	if ctx.Err() != nil {
+		return nil // cancelled on purpose
+	}
+	if err != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return errors.New(msg)
+		}
+		return err
+	}
+	return nil
+}
+
+// readLines sends every line of r, without the line ending. Lines longer than
+// maxLogLine are truncated.
+func readLines(r io.Reader, send func(string)) {
+	br := bufio.NewReaderSize(r, 4096)
+	var line []byte
+	for {
+		chunk, isPrefix, err := br.ReadLine()
+		if len(line) < maxLogLine {
+			line = append(line, chunk...)
+		}
+		if err != nil {
+			return
+		}
+		if !isPrefix {
+			send(strings.TrimRight(string(line), "\r"))
+			line = line[:0]
+		}
+	}
 }
 
 func inspect(id string) (string, error) {

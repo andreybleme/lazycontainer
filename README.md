@@ -34,13 +34,13 @@ Containers started with docker compose are grouped by project, like a desktop ap
 
 Press `tab` / `shift+tab` to move between the three panels (containers, images, details), or click a panel with the mouse. The focused panel is drawn with a thick blue border.
 
-Press `left` / `right` to switch the container tabs: Info, Logs and Stats (live CPU, memory, network, disk and process count, refreshed continuously; if the container restarts it keeps the last sample and recovers by itself).
+Press `left` / `right` to switch the container tabs: Info, Logs (live: new lines appear as the container writes them, and they follow the end unless you scroll up) and Stats (live CPU, memory, network, disk and process count, refreshed continuously; if the container restarts it keeps the last sample and recovers by itself).
 
 Press `enter` to select a resource (container or image) and see its details. On a container, `enter` also moves the focus to the details panel.
 
 Press `?` to open a modal with all keyboard shortcuts (`esc` or `?` closes it).
 
-On a selected container: `u` start, `s` stop, `r` restart.
+On a selected container: `u` start, `s` stop, `r` restart. The list shows the change at once (`starting`, `stopping`, `restarting`) and then the real state. It also refreshes every second, so changes made from another terminal show up by themselves.
 
 Press `q` or `ctrl+c` to exit
 

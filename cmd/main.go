@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -44,6 +46,10 @@ type model struct {
 	containersTable table.Model
 	containers      []container.Container
 	rows            []listRow // what each row of containersTable shows
+	shownRows       []table.Row
+	pending         map[string]string // container ID -> transient state while an action runs
+	settling        map[string]bool   // actions that ended; their transient state stays until the next list arrives
+	listGen         int               // bumped when an action ends, to drop stale list answers and ticks
 
 	imageTable table.Model
 	images     []image.Image
@@ -52,6 +58,14 @@ type model struct {
 
 	containerTab string
 	logsViewport viewport.Model
+
+	// live logs: follow starts the stream (container.FollowLogs, replaceable
+	// in tests); stream is the one currently open, logLines its last lines.
+	follow   followFunc
+	stream   *logStream
+	logGen   int // bumped whenever the stream changes, to drop stale chunks
+	logLines []string
+	logsErr  string
 
 	width  int
 	height int
@@ -68,6 +82,155 @@ type model struct {
 	statsErr error
 	hasStats bool // stats holds a good sample of statsID
 	statsGen int
+}
+
+// followFunc streams the logs of a container until ctx is cancelled.
+type followFunc func(ctx context.Context, id string, tail int, send func(string)) error
+
+const (
+	// logBatchWindow is how long the UI waits to group log lines into one
+	// redraw. Chatty containers would otherwise redraw once per line.
+	logBatchWindow = 50 * time.Millisecond
+	logBatchMax    = 1000
+)
+
+// logStream is one open `logs --follow` process.
+type logStream struct {
+	id      string
+	started string // StartedAt of the container when the stream was opened
+	gen     int
+	cancel  context.CancelFunc
+	ch      chan string
+	err     error // set before ch is closed
+	ended   bool  // set by Update once the stream finished
+}
+
+// logChunkMsg carries the lines that arrived within one batch window.
+type logChunkMsg struct {
+	gen   int
+	lines []string
+	done  bool  // the stream ended after these lines
+	err   error // why it ended, when it did not end by cancellation
+}
+
+// waitLogs blocks until a line arrives, then keeps collecting for
+// logBatchWindow (or logBatchMax lines) and delivers everything as one message.
+func waitLogs(s *logStream) tea.Cmd {
+	return func() tea.Msg {
+		line, ok := <-s.ch
+		if !ok {
+			return logChunkMsg{gen: s.gen, done: true, err: s.err}
+		}
+		lines := []string{line}
+		timer := time.NewTimer(logBatchWindow)
+		defer timer.Stop()
+		for len(lines) < logBatchMax {
+			select {
+			case l, ok := <-s.ch:
+				if !ok {
+					return logChunkMsg{gen: s.gen, lines: lines, done: true, err: s.err}
+				}
+				lines = append(lines, l)
+			case <-timer.C:
+				return logChunkMsg{gen: s.gen, lines: lines}
+			}
+		}
+		return logChunkMsg{gen: s.gen, lines: lines}
+	}
+}
+
+// logsActive reports whether the logs tab of a container is visible.
+func (m model) logsActive() bool {
+	return m.source == paneContainers && m.containerTab == containerLogsTab
+}
+
+// stopLogs closes the stream and invalidates anything it still has in flight.
+func (m *model) stopLogs() {
+	if m.stream != nil {
+		m.stream.cancel()
+		m.stream = nil
+	}
+	m.logGen++
+}
+
+// syncLogs makes the open stream match what the screen needs: the logs of the
+// selected container while the logs tab is visible, nothing otherwise. It also
+// reopens the stream (clearing the panel) when the container was restarted,
+// because the CLI starts a fresh log then. Update calls it after every message.
+func (m *model) syncLogs() tea.Cmd {
+	if m.follow == nil {
+		return nil
+	}
+	var want container.Container
+	if m.logsActive() {
+		want, _ = m.selectedContainer()
+	}
+	if want.ID == "" {
+		if m.stream != nil {
+			m.stopLogs()
+		}
+		return nil
+	}
+	if s := m.stream; s != nil && s.id == want.ID && s.started == want.StartedAt {
+		return nil // already following this run of this container
+	}
+
+	m.stopLogs()
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &logStream{id: want.ID, started: want.StartedAt, gen: m.logGen, cancel: cancel, ch: make(chan string, 1024)}
+	m.stream = s
+	m.logLines, m.logsErr = nil, ""
+	m.logsViewport.SetContent("")
+
+	follow := m.follow
+	return func() tea.Msg {
+		go func() {
+			err := follow(ctx, s.id, container.LogTailLines, func(line string) {
+				select {
+				case s.ch <- line:
+				case <-ctx.Done():
+				}
+			})
+			s.err = err
+			close(s.ch)
+		}()
+		return waitLogs(s)()
+	}
+}
+
+// appendLogs adds lines to the buffer (last LogTailLines kept) and refreshes
+// the viewport. It follows the end only when the user is already there; when
+// they scrolled up it keeps their position even if old lines were trimmed.
+func (m *model) appendLogs(lines []string) {
+	atBottom := m.logsViewport.AtBottom()
+	offset := m.logsViewport.YOffset
+
+	for _, l := range lines {
+		m.logLines = append(m.logLines, strings.ReplaceAll(l, "\t", "    "))
+	}
+	dropped := 0
+	if over := len(m.logLines) - container.LogTailLines; over > 0 {
+		m.logLines = append([]string(nil), m.logLines[over:]...)
+		dropped = over
+	}
+	m.renderLogs()
+	if atBottom {
+		m.logsViewport.GotoBottom()
+	} else {
+		m.logsViewport.SetYOffset(max(0, offset-dropped))
+	}
+}
+
+// renderLogs puts the buffered lines (and the end notice) in the viewport.
+func (m *model) renderLogs() {
+	text := strings.Join(m.logLines, "\n")
+	if m.logsErr != "" {
+		if text != "" {
+			text += "\n"
+		}
+		text += "— " + m.logsErr + " —"
+	}
+	m.logsViewport.SetContent(text)
 }
 
 // statsInterval is the pause between the end of one stats sample and the start
@@ -134,6 +297,9 @@ func (m *model) openContainerTab() tea.Cmd {
 	if m.containerTab == containerStatsTab {
 		return m.startStats()
 	}
+	if m.containerTab == containerLogsTab {
+		m.stopLogs() // enter reloads: syncLogs opens a fresh stream
+	}
 	m.loadContainerTab()
 	return nil
 }
@@ -179,6 +345,64 @@ func (m model) paneAt(x, y int) (pane, bool) {
 	}
 }
 
+// listInterval is the pause between the end of one list refresh and the start
+// of the next. `container list` takes ~20ms, so polling is cheap and keeps the
+// panel in sync with changes made outside the app (compose up, other shell).
+const listInterval = time.Second
+
+type listTickMsg struct{ gen int }
+
+type listMsg struct {
+	gen        int
+	containers []container.Container
+	err        error
+}
+
+// listTick waits listInterval and then asks for a refresh. The generation
+// makes ticks of a replaced loop harmless, so only one loop is ever alive.
+func listTick(gen int) tea.Cmd {
+	return tea.Tick(listInterval, func(time.Time) tea.Msg { return listTickMsg{gen} })
+}
+
+// fetchListCmd reads the container list off the UI goroutine. gen lets Update
+// discard an answer that was requested before an action finished.
+func fetchListCmd(gen int) tea.Cmd {
+	return func() tea.Msg {
+		cs, err := container.ListAll()
+		return listMsg{gen: gen, containers: cs, err: err}
+	}
+}
+
+// Transient states shown while an action is running, before the CLI reports
+// the final one.
+const (
+	stateStarting   = "starting"
+	stateStopping   = "stopping"
+	stateRestarting = "restarting"
+)
+
+// action describes a container operation bound to a key.
+type action struct {
+	label   string // used in messages
+	pending string // transient state shown in the list
+	run     func(id string) error
+}
+
+var actions = map[string]action{
+	keyStart:   {"start", stateStarting, container.Start},
+	keyStop:    {"stop", stateStopping, container.Stop},
+	keyRestart: {"restart", stateRestarting, container.Restart},
+}
+
+// stateOf is the state shown for a container: the transient one while an
+// action runs on it, the CLI's otherwise.
+func stateOf(c container.Container, pending map[string]string) string {
+	if st, ok := pending[c.ID]; ok {
+		return st
+	}
+	return c.State
+}
+
 // actionDoneMsg reports the result of an async container action.
 type actionDoneMsg struct {
 	label string
@@ -204,7 +428,7 @@ const standaloneGroup = "standalone"
 // buildRows groups containers by compose project, like a desktop app does:
 // a header row per project followed by its services, then the containers that
 // were not started by compose. Projects and services are sorted by name.
-func buildRows(containers []container.Container) ([]listRow, []table.Row) {
+func buildRows(containers []container.Container, pending map[string]string) ([]listRow, []table.Row) {
 	groups := map[string][]int{}
 	var projects []string
 	var standalone []int
@@ -235,7 +459,7 @@ func buildRows(containers []container.Container) ([]listRow, []table.Row) {
 		byName(idxs)
 		running := 0
 		for _, i := range idxs {
-			if containers[i].State == "running" {
+			if stateOf(containers[i], pending) == "running" {
 				running++
 			}
 		}
@@ -243,12 +467,16 @@ func buildRows(containers []container.Container) ([]listRow, []table.Row) {
 		tableRows = append(tableRows, table.Row{"▾ " + title, fmt.Sprintf("%d/%d up", running, len(idxs))})
 		for _, i := range idxs {
 			c := containers[i]
+			state := stateOf(c, pending)
 			dot := "○"
-			if c.State == "running" {
+			switch state {
+			case "running":
 				dot = "●"
+			case stateStarting, stateStopping, stateRestarting:
+				dot = "◐"
 			}
 			rows = append(rows, listRow{idx: i})
-			tableRows = append(tableRows, table.Row{"  " + dot + " " + c.Name, c.State})
+			tableRows = append(tableRows, table.Row{"  " + dot + " " + c.Name, state})
 		}
 	}
 	for _, p := range projects {
@@ -277,7 +505,11 @@ func (m *model) setContainers(containers []container.Container) {
 	}
 	m.containers = containers
 	var tableRows []table.Row
-	m.rows, tableRows = buildRows(containers)
+	m.rows, tableRows = buildRows(containers, m.pending)
+	if reflect.DeepEqual(tableRows, m.shownRows) {
+		return // nothing visible changed: keep scroll position, skip the redraw
+	}
+	m.shownRows = tableRows
 	m.containersTable.SetRows(tableRows)
 
 	cursor := 0
@@ -317,15 +549,6 @@ func (m *model) skipHeaders(before int) {
 	}
 }
 
-func (m *model) refreshContainers() {
-	containers, err := container.ListAll()
-	if err != nil {
-		m.infoBox = fmt.Sprintf("Error listing containers: %v", err)
-		return
-	}
-	m.setContainers(containers)
-}
-
 // container tab menu constants
 const (
 	containerInfoTab  = "Info"
@@ -343,7 +566,7 @@ func (m *model) resize(width, height int) {
 
 	leftWidth, rightWidth, topHeight, bottomHeight := m.layout()
 
-	m.containersTable.SetColumns(tableColumns(m.containersTable.Columns(), leftWidth-2, leftWidth-2-13))
+	m.containersTable.SetColumns(tableColumns(m.containersTable.Columns(), leftWidth-2, leftWidth-2-14))
 	m.imageTable.SetColumns(tableColumns(m.imageTable.Columns(), leftWidth-2, (leftWidth-2)*6/10))
 	m.containersTable.SetHeight(max(3, topHeight-2))
 	m.imageTable.SetHeight(max(3, bottomHeight-2))
@@ -371,15 +594,40 @@ func tableColumns(cols []table.Column, inner, firstWidth int) []table.Column {
 }
 
 func (m model) Init() tea.Cmd {
-	return nil
+	return listTick(m.listGen)
 }
 
+// Update runs the message handler and then reconciles the log stream with the
+// resulting state, so no handler has to remember to open or close it.
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.update(msg)
+	nm, ok := next.(model)
+	if !ok {
+		return next, cmd
+	}
+	return nm, tea.Batch(cmd, nm.syncLogs())
+}
+
+func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
 
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.resize(msg.Width, msg.Height)
+	case logChunkMsg:
+		if msg.gen != m.logGen || m.stream == nil {
+			return m, nil // chunk of a stream that was replaced or closed
+		}
+		m.appendLogs(msg.lines)
+		if msg.done {
+			m.stream.ended = true
+			if msg.err != nil {
+				m.logsErr = "log stream ended: " + msg.err.Error()
+				m.renderLogs()
+			}
+			return m, nil
+		}
+		return m, waitLogs(m.stream)
 	case statsMsg:
 		if msg.gen != m.statsGen {
 			return m, nil // answer of a loop that was replaced
@@ -416,20 +664,52 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.logsViewport, cmd = m.logsViewport.Update(msg)
 		}
 		return m, cmd
+	case listTickMsg:
+		if msg.gen != m.listGen {
+			return m, nil // tick of a replaced loop
+		}
+		return m, fetchListCmd(m.listGen)
+	case listMsg:
+		if msg.gen != m.listGen {
+			// requested before an action finished: it may show the old state.
+			// The reply to the refresh asked by actionDoneMsg follows.
+			return m, nil
+		}
+		// the answer is newer than every finished action: their transient
+		// states can go now, so the row never flashes the old state
+		for id := range m.settling {
+			delete(m.pending, id)
+			delete(m.settling, id)
+		}
+		// a failed refresh keeps the last known list; the next tick retries
+		if msg.err == nil {
+			m.setContainers(msg.containers)
+		} else {
+			m.setContainers(m.containers)
+		}
+		return m, listTick(m.listGen)
 	case actionDoneMsg:
 		if msg.err != nil {
 			m.infoBox = fmt.Sprintf("Failed to %s %s: %v", msg.label, msg.id, msg.err)
 		} else {
 			m.infoBox = fmt.Sprintf("Container %s: %s done", msg.id, msg.label)
 		}
-		m.refreshContainers()
-		return m, nil
+		// keep the transient state until the fresh list arrives (settling)
+		if m.settling == nil {
+			m.settling = map[string]bool{}
+		}
+		m.settling[msg.id] = true
+		m.listGen++
+		// the old loop's tick and answer are now stale and die by themselves;
+		// this refresh starts the only loop that stays alive
+		return m, fetchListCmd(m.listGen)
 	case tea.KeyMsg:
 		if m.showHelp {
 			switch msg.String() {
 			case keyHelp, "esc":
 				m.showHelp = false
 			case "q", "ctrl+c":
+				m.stopLogs()
 				return m, tea.Quit
 			}
 			return m, nil
@@ -447,20 +727,24 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.infoBox = "No container selected"
 				return m, nil
 			}
-			label, fn := "start", container.Start
-			switch msg.String() {
-			case keyStop:
-				label, fn = "stop", container.Stop
-			case keyRestart:
-				label, fn = "restart", container.Restart
+			if _, busy := m.pending[c.ID]; busy && !m.settling[c.ID] {
+				return m, nil // one action at a time per container
 			}
-			m.infoBox = fmt.Sprintf("Running %s on %s...", label, c.ID)
-			return m, containerAction(label, c.ID, fn)
+			a := actions[msg.String()]
+			if m.pending == nil {
+				m.pending = map[string]string{}
+			}
+			m.pending[c.ID] = a.pending
+			delete(m.settling, c.ID)
+			m.setContainers(m.containers) // show the transient state now
+			m.infoBox = fmt.Sprintf("Running %s on %s...", a.label, c.ID)
+			return m, containerAction(a.label, c.ID, a.run)
 		case "tab":
 			return m, m.focusPane((m.focus + 1) % paneCount)
 		case "shift+tab":
 			return m, m.focusPane((m.focus + paneCount - 1) % paneCount)
 		case "q", "ctrl+c":
+			m.stopLogs()
 			return m, tea.Quit
 		case "left", "right":
 			// tabs belong to containers: usable from the containers list or
@@ -517,21 +801,8 @@ func (m *model) loadContainerTab() {
 		return
 	}
 
-	if m.containerTab == containerStatsTab {
-		return // stats are refreshed by the stats loop
-	}
-
-	if m.containerTab == containerLogsTab {
-		logs, err := container.GetLogs(containerSelected.ID)
-		if err != nil {
-			m.infoBox = fmt.Sprintf("Error reading logs for container %s: %v", containerSelected.ID, err)
-		} else {
-			m.infoBox = logs
-		}
-		m.logsViewport.SetContent(m.infoBox)
-		// always start from the latest log line
-		m.logsViewport.GotoBottom()
-		return
+	if m.containerTab == containerStatsTab || m.containerTab == containerLogsTab {
+		return // stats and logs are fed by their own streams
 	}
 
 	containerDetails, err := container.GetDetails(containerSelected.ID)
@@ -605,6 +876,10 @@ func (m model) View() string {
 		case containerLogsTab:
 			// the viewport already renders only the visible lines; just clip
 			// long lines so they cannot break the layout
+			if len(m.logLines) == 0 && m.logsErr == "" {
+				content = lipgloss.NewStyle().Foreground(lipgloss.Color("240")).Render("Waiting for logs...")
+				break
+			}
 			logs := lipgloss.NewStyle().MaxWidth(m.logsViewport.Width).Render(m.logsViewport.View())
 			bar := scrollbar(m.logsViewport.Height, m.logsViewport.TotalLineCount(), m.logsViewport.YOffset)
 			content = lipgloss.JoinHorizontal(lipgloss.Top, logs, bar)
@@ -739,7 +1014,7 @@ func main() {
 
 	containerColumns := []table.Column{
 		{Title: "Containers", Width: 22},
-		{Title: "", Width: 9},
+		{Title: "", Width: 10},
 	}
 
 	containersTable := table.New(
@@ -801,9 +1076,14 @@ func main() {
 		images:          images,
 		containerTab:    containerInfoTab,
 		logsViewport:    viewport.New(infoBoxWidth, infoBoxRows),
+		follow:          container.FollowLogs,
 	}
 	m.setContainers(containers)
-	if _, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion()).Run(); err != nil {
+	final, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
+	if fm, ok := final.(model); ok {
+		fm.stopLogs() // never leave a `container logs --follow` behind
+	}
+	if err != nil {
 		fmt.Println("Error running program:", err)
 		os.Exit(1)
 	}
