@@ -30,9 +30,19 @@ $ lazycontainer
 
 Press `key-up` ⬆️ / `key-down` ⬇️ to navigate across containers.
 
-Press `tab` to switch between containers and images.
+Containers started with docker compose are grouped by project, like a desktop app: a header per project (`▾ deploy  3/3 up`) and, below it, each service by name. Containers that were not started by compose go under `standalone`. The Info tab also shows the project and service.
 
-Press `enter` to select a resource (container or image) and see its details.
+Press `tab` / `shift+tab` to move between the three panels (containers, images, details), or click a panel with the mouse. The focused panel is drawn with a thick blue border.
+
+Press `left` / `right` to switch the container tabs: Info, Logs (live: new lines appear as the container writes them, and they follow the end unless you scroll up) and Stats (live CPU, memory, network, disk and process count, refreshed continuously; if the container restarts it keeps the last sample and recovers by itself).
+
+In the Logs tab long lines wrap onto the next rows. Drag with the left mouse button over the logs to select text: it is highlighted and copied to the clipboard when you release the button (`pbcopy` on macOS, an OSC 52 escape elsewhere), and the tab bar shows `Copied N lines`. Wrapped rows are copied as one line. Dragging above or below the logs scrolls them. A click without dragging, `esc` (details panel focused), a resize or a reopened stream clears the selection.
+
+Press `enter` to select a resource (container or image) and see its details. On a container, `enter` also moves the focus to the details panel.
+
+Press `?` to open a modal with all keyboard shortcuts (`esc` or `?` closes it).
+
+On a selected container: `u` start, `s` stop, `r` restart. The list shows the change at once (`starting`, `stopping`, `restarting`) and then the real state. It also refreshes every second, so changes made from another terminal show up by themselves.
 
 Press `q` or `ctrl+c` to exit
 

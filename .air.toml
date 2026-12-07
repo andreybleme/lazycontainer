@@ -1,0 +1,15 @@
+root = "."
+tmp_dir = "tmp"
+
+[build]
+  cmd = "go build -o ./tmp/lazycontainer ./cmd"
+  bin = "./tmp/lazycontainer"
+  include_ext = ["go"]
+  exclude_dir = ["tmp", ".git", ".atl"]
+  exclude_regex = ["_test\\.go"]
+  # stop the TUI cleanly before rebuilding
+  send_interrupt = true
+  kill_delay = "200ms"
+
+[misc]
+  clean_on_exit = true
